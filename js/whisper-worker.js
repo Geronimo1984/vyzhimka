@@ -1,0 +1,48 @@
+// Распознавание речи Whisper прямо в браузере (Transformers.js).
+// Модель скачивается один раз при первом использовании и дальше берётся из кэша браузера.
+
+import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+
+env.allowLocalModels = false;
+env.useBrowserCache = true;
+
+const MODELS = {
+  tiny: 'onnx-community/whisper-tiny',
+  base: 'onnx-community/whisper-base',
+  small: 'onnx-community/whisper-small',
+};
+
+let current = { size: null, pipe: null };
+
+async function getPipeline(size) {
+  if (current.size === size && current.pipe) return current.pipe;
+  const files = {};
+  const pipe = await pipeline('automatic-speech-recognition', MODELS[size] || MODELS.base, {
+    dtype: 'q8',
+    device: 'wasm',
+    progress_callback: p => {
+      if (p.status !== 'progress' || !p.total) return;
+      files[p.file] = { loaded: p.loaded, total: p.total };
+      const all = Object.values(files);
+      const loaded = all.reduce((s, f) => s + f.loaded, 0);
+      const total = all.reduce((s, f) => s + f.total, 0);
+      self.postMessage({ type: 'download', loaded, total });
+    },
+  });
+  current = { size, pipe };
+  return pipe;
+}
+
+self.onmessage = async ({ data }) => {
+  if (data.type !== 'transcribe') return;
+  try {
+    const pipe = await getPipeline(data.size);
+    self.postMessage({ type: 'status', status: 'transcribing' });
+    const options = { task: 'transcribe', chunk_length_s: 30, stride_length_s: 5, return_timestamps: true };
+    if (data.language && data.language !== 'auto') options.language = data.language;
+    const out = await pipe(data.audio, options);
+    self.postMessage({ type: 'result', text: out.text || '', chunks: out.chunks || [] });
+  } catch (err) {
+    self.postMessage({ type: 'error', message: String(err && err.message || err) });
+  }
+};

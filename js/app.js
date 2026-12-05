@@ -1,0 +1,666 @@
+// Интерфейс «Выжимки»: список заметок, заметка, добавление рилса, настройки.
+
+import { db, settings } from './db.js';
+import { loadVideo, extractKeyFrames, readFramesText, extractAudio, transcribe, guessSpeechLanguage } from './pipeline.js';
+import { makeNote } from './deepseek.js';
+
+const $app = document.getElementById('app');
+const $sheets = document.getElementById('sheet-root');
+
+// ---------- Иконки (в стиле SF Symbols, обводкой) ----------
+const ICONS = {
+  compose: '<path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M18.4 2.6a2 2 0 0 1 2.9 2.9L12 14.8l-3.6.9.9-3.6z"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  back: '<path d="m15 18-6-6 6-6"/>',
+  more: '<circle cx="12" cy="12" r="9"/><circle cx="8" cy="12" r=".6" fill="currentColor"/><circle cx="12" cy="12" r=".6" fill="currentColor"/><circle cx="16" cy="12" r=".6" fill="currentColor"/>',
+  share: '<path d="M12 3v12"/><path d="m8 7 4-4 4 4"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  circle: '<circle cx="12" cy="12" r="9"/>',
+  spinner: '<path d="M12 3a9 9 0 1 0 9 9"/>',
+  x: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>',
+  film: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4M3 12h18"/>',
+  notes: '<rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  bell: '<path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>',
+  copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 9.2-9.2M17 6l3 3M15 8l2 2"/>',
+};
+const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// Простейшая разметка: абзацы, маркированные и нумерованные списки, **жирный**.
+function renderText(text) {
+  const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  const out = [];
+  let list = null;
+  const flush = () => { if (list) { out.push(`<${list.tag}>${list.items.join('')}</${list.tag}>`); list = null; } };
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trim();
+    const ul = line.match(/^[-•*]\s+(.*)/);
+    const ol = line.match(/^\d+[.)]\s+(.*)/);
+    if (ul || ol) {
+      const tag = ul ? 'ul' : 'ol';
+      if (!list || list.tag !== tag) { flush(); list = { tag, items: [] }; }
+      list.items.push(`<li>${inline((ul || ol)[1])}</li>`);
+    } else {
+      flush();
+      if (line) out.push(`<p>${inline(line)}</p>`);
+    }
+  }
+  flush();
+  return out.join('');
+}
+
+function fmtDate(ts) {
+  const d = new Date(ts), now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const yesterday = new Date(now - 864e5).toDateString() === d.toDateString();
+  if (sameDay) return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  if (yesterday) return 'Вчера';
+  return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+}
+
+function plural(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+function toast(text) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = text;
+  document.body.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  setTimeout(() => { el.classList.remove('show'); setTimeout(() => el.remove(), 300); }, 1800);
+}
+
+// Адреса картинок кадров (blob → objectURL), чтобы не пересоздавать при каждой отрисовке.
+const urlCache = new Map();
+function frameUrl(note, id) {
+  const f = note.frames?.find(x => x.id === id);
+  if (!f?.blob) return '';
+  const key = `${note.id}:${id}`;
+  if (!urlCache.has(key)) urlCache.set(key, URL.createObjectURL(f.blob));
+  return urlCache.get(key);
+}
+
+// ---------- Состояние ----------
+const state = { notes: [], folder: 'Все', query: '', processing: new Map() };
+
+async function reload() {
+  state.notes = await db.all();
+}
+
+// ---------- Маршруты ----------
+function route() {
+  const m = location.hash.match(/^#\/note\/(.+)$/);
+  if (m) renderNote(decodeURIComponent(m[1]));
+  else renderList();
+  window.scrollTo(0, 0);
+}
+window.addEventListener('hashchange', route);
+
+function onScrollNavbar() {
+  const nav = document.querySelector('.navbar');
+  if (nav) nav.classList.toggle('scrolled', window.scrollY > 40);
+}
+window.addEventListener('scroll', onScrollNavbar, { passive: true });
+
+// ---------- Список заметок ----------
+function folderCounts() {
+  const counts = new Map();
+  for (const n of state.notes) counts.set(n.topic, (counts.get(n.topic) || 0) + 1);
+  return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+}
+
+function filteredNotes() {
+  const q = state.query.trim().toLowerCase();
+  return state.notes.filter(n => {
+    if (state.folder !== 'Все' && n.topic !== state.folder) return false;
+    if (!q) return true;
+    const hay = [n.title, n.summary, n.topic, ...(n.sections || []).map(s => s.heading + ' ' + s.text), ...(n.checklist || []).map(c => c.text), n.caption]
+      .join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function noteRow(n) {
+  const thumb = n.cover ? `<img class="thumb" src="${frameUrl(n, n.cover)}" alt="">` : `<div class="thumb"></div>`;
+  const total = n.checklist?.length || 0;
+  const done = n.checklist?.filter(c => c.done).length || 0;
+  const meta = [
+    `<span>${esc(n.topic)}</span>`,
+    total ? `<span>· ${icon('check')}${done}/${total}</span>` : '',
+    n.remindAt ? `<span>· ${icon('bell')}</span>` : '',
+  ].join('');
+  return `<button class="note-row" data-open="${esc(n.id)}">
+    ${thumb}
+    <div class="body">
+      <div class="t">${esc(n.title)}</div>
+      <div class="sub"><b>${fmtDate(n.created)}</b>${esc(n.summary)}</div>
+      <div class="meta">${meta.replace(/<svg class="i /g, '<svg style="width:13px;height:13px" class="i ')}</div>
+    </div>
+  </button>`;
+}
+
+function processingRows() {
+  return [...state.processing.values()].map(p => `
+    <div class="note-row">
+      <div class="thumb" style="display:grid;place-items:center"><span class="progress-dots"></span></div>
+      <div class="body">
+        <div class="t">${esc(p.name)}</div>
+        <div class="sub">${esc(p.stage)}</div>
+      </div>
+    </div>`).join('');
+}
+
+function renderList() {
+  const folders = folderCounts();
+  if (state.folder !== 'Все' && !folders.some(([f]) => f === state.folder)) state.folder = 'Все';
+  const list = filteredNotes();
+  const hasAny = state.notes.length || state.processing.size;
+
+  $app.innerHTML = `
+  <div class="page">
+    <div class="navbar">
+      <span></span>
+      <span class="title-small">Заметки</span>
+      <div class="nav-right">
+        <button class="nav-btn" data-act="settings" aria-label="Настройки">${icon('gear')}</button>
+      </div>
+    </div>
+    <h1 class="large-title">Заметки</h1>
+    ${hasAny ? `
+    <label class="search">${icon('search')}<input type="search" placeholder="Поиск" value="${esc(state.query)}" data-search></label>
+    ${folders.length > 1 ? `<div class="chips">
+      ${[['Все', state.notes.length], ...folders].map(([f, c]) => `<button class="chip ${f === state.folder ? 'active' : ''}" data-folder="${esc(f)}">${esc(f)}<span class="count">${c}</span></button>`).join('')}
+    </div>` : ''}
+    <div class="group" data-list>
+      ${processingRows()}
+      ${list.map(noteRow).join('')}
+    </div>
+    ${!list.length && !state.processing.size ? `<p class="footnote" style="text-align:center;margin-top:24px">Ничего не найдено</p>` : ''}
+    ` : `
+    <div class="empty">
+      ${icon('film')}
+      <h2>Рилсы — в заметки</h2>
+      <p>Добавьте сохранённое видео, и приложение сделает из него заметку: суть, важные кадры и чек-лист.</p>
+      <button class="btn inline" data-act="add">Добавить рилс</button>
+    </div>`}
+  </div>
+  <div class="toolbar"><div class="inner">
+    <span></span>
+    <span class="count">${state.notes.length ? `${state.notes.length} ${plural(state.notes.length, 'заметка', 'заметки', 'заметок')}` : ''}</span>
+    <button class="nav-btn" data-act="add" aria-label="Новая заметка">${icon('compose')}</button>
+  </div></div>`;
+
+  const search = $app.querySelector('[data-search]');
+  search?.addEventListener('input', e => {
+    state.query = e.target.value;
+    const box = $app.querySelector('[data-list]');
+    box.innerHTML = processingRows() + filteredNotes().map(noteRow).join('');
+  });
+  onScrollNavbar();
+}
+
+$app.addEventListener('click', e => {
+  const el = e.target.closest('[data-open],[data-folder],[data-act]');
+  if (!el) return;
+  if (el.dataset.open) location.hash = `#/note/${encodeURIComponent(el.dataset.open)}`;
+  else if (el.dataset.folder) { state.folder = el.dataset.folder; renderList(); }
+  else if (el.dataset.act === 'add') openAddSheet();
+  else if (el.dataset.act === 'settings') openSettings();
+});
+
+// ---------- Заметка ----------
+async function renderNote(id) {
+  const note = await db.get(id);
+  if (!note) { location.hash = '#/'; return; }
+  const total = note.checklist?.length || 0;
+  const done = note.checklist?.filter(c => c.done).length || 0;
+  const coverUsedInText = note.sections.some(s => s.frame === note.cover);
+
+  $app.innerHTML = `
+  <div class="page">
+    <div class="navbar">
+      <button class="nav-btn" data-act="back">${icon('back')}Заметки</button>
+      <span class="title-small">${esc(note.title)}</span>
+      <div class="nav-right">
+        <button class="nav-btn" data-act="share" aria-label="Поделиться">${icon('share')}</button>
+        <button class="nav-btn" data-act="more" aria-label="Ещё">${icon('more')}</button>
+      </div>
+    </div>
+    ${note.cover && !coverUsedInText ? `<img class="note-cover" src="${frameUrl(note, note.cover)}" alt="">` : ''}
+    <h1 class="note-title">${esc(note.title)}</h1>
+    <div class="note-meta">
+      <span class="pill">${icon('folder').replace('class="i ', 'style="width:13px;height:13px" class="i ')}${esc(note.topic)}</span>
+      <span>${new Date(note.created).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' })}</span>
+      ${note.remindAt ? `<span class="pill">${icon('bell').replace('class="i ', 'style="width:13px;height:13px" class="i ')}${new Date(note.remindAt).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>` : ''}
+    </div>
+    ${note.summary ? `<div class="summary"><div class="label">Суть</div>${esc(note.summary)}</div>` : ''}
+    <div class="prose">
+      ${note.sections.map(s => `
+        ${s.heading ? `<h3>${esc(s.heading)}</h3>` : ''}
+        ${renderText(s.text)}
+        ${s.frame ? `<figure class="frame"><img src="${frameUrl(note, s.frame)}" alt="" loading="lazy"><figcaption>Кадр ${fmtTs(note.frames.find(f => f.id === s.frame)?.t)}</figcaption></figure>` : ''}
+      `).join('')}
+    </div>
+    ${total ? `
+      <div class="section-header">Чек-лист<span class="check-progress">${done} из ${total}</span></div>
+      <div class="group">
+        ${note.checklist.map((c, i) => `
+          <button class="check-row ${c.done ? 'done' : ''}" data-check="${i}">
+            <span class="check">${icon('check')}</span><span class="txt">${esc(c.text)}</span>
+          </button>`).join('')}
+      </div>` : ''}
+    <div class="group" style="margin-top:24px">
+      <button class="cell" data-act="remind"><span class="ic" style="background:#ff3b30">${icon('bell')}</span><span class="lbl">Напомнить</span><span class="val">${note.remindAt ? 'В календаре' : ''}</span></button>
+      <button class="cell" data-act="copy"><span class="ic" style="background:#8e8e93">${icon('copy')}</span><span class="lbl">Скопировать текст</span></button>
+    </div>
+    ${note.transcriptText || note.caption ? `
+      <details class="transcript"><summary>Исходный текст рилса</summary>
+        <pre>${esc([note.caption && `Подпись: ${note.caption}`, note.transcriptText && `Речь: ${note.transcriptText}`, note.ocrText && `Текст на кадрах: ${note.ocrText}`].filter(Boolean).join('\n\n'))}</pre>
+      </details>` : ''}
+  </div>`;
+  onScrollNavbar();
+
+  if (noteHandler) $app.removeEventListener('click', noteHandler);
+  const handler = noteHandler = async e => {
+    const el = e.target.closest('[data-check],[data-act]');
+    if (!el || !location.hash.startsWith('#/note/')) return;
+    if (el.dataset.check != null) {
+      const i = +el.dataset.check;
+      note.checklist[i].done = !note.checklist[i].done;
+      el.classList.toggle('done', note.checklist[i].done);
+      await db.put(note);
+      const d = note.checklist.filter(c => c.done).length;
+      $app.querySelector('.check-progress').textContent = `${d} из ${note.checklist.length}`;
+      await reload();
+      return;
+    }
+    const act = el.dataset.act;
+    if (act === 'back') history.length > 1 ? history.back() : (location.hash = '#/');
+    if (act === 'share') shareNote(note);
+    if (act === 'copy') { await navigator.clipboard.writeText(noteToText(note)); toast('Текст скопирован'); }
+    if (act === 'remind') openRemind(note);
+    if (act === 'more') openActions(note);
+  };
+  $app.addEventListener('click', handler);
+}
+let noteHandler = null;
+
+const fmtTs = t => { const s = Math.round(t || 0); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+
+function noteToText(note) {
+  const parts = [note.title, '', note.summary, ''];
+  for (const s of note.sections) {
+    if (s.heading) parts.push(s.heading);
+    parts.push(s.text, '');
+  }
+  if (note.checklist?.length) {
+    parts.push('Чек-лист:');
+    for (const c of note.checklist) parts.push(`${c.done ? '☑' : '☐'} ${c.text}`);
+  }
+  return parts.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+async function shareNote(note) {
+  const text = noteToText(note);
+  const files = [];
+  if (note.cover) {
+    const f = note.frames.find(x => x.id === note.cover);
+    if (f?.blob) files.push(new File([f.blob], 'кадр.jpg', { type: 'image/jpeg' }));
+  }
+  try {
+    if (navigator.canShare?.({ files, text })) await navigator.share({ title: note.title, text, files });
+    else if (navigator.share) await navigator.share({ title: note.title, text });
+    else { await navigator.clipboard.writeText(text); toast('Текст скопирован'); }
+  } catch { /* пользователь закрыл меню «Поделиться» */ }
+}
+
+// ---------- Листы (sheets) ----------
+function openSheet(html, { onClose } = {}) {
+  const backdrop = document.createElement('div');
+  backdrop.className = 'backdrop';
+  const sheet = document.createElement('div');
+  sheet.className = 'sheet';
+  sheet.setAttribute('role', 'dialog');
+  sheet.innerHTML = `<div class="grabber"></div>${html}`;
+  $sheets.append(backdrop, sheet);
+  requestAnimationFrame(() => { backdrop.classList.add('show'); sheet.classList.add('show'); });
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    backdrop.classList.remove('show');
+    sheet.classList.remove('show');
+    setTimeout(() => { backdrop.remove(); sheet.remove(); }, 350);
+    onClose?.();
+  };
+  backdrop.addEventListener('click', close);
+  sheet.addEventListener('click', e => { if (e.target.closest('[data-close]')) close(); });
+  return { sheet, close };
+}
+
+function openActions(note) {
+  const { sheet, close } = openSheet(`
+    <div class="action-list">
+      <div class="group">
+        <button data-a="folder">Переместить в папку…</button>
+        <button data-a="rename">Переименовать</button>
+        <button class="destructive" data-a="delete">Удалить заметку</button>
+      </div>
+      <div class="group"><button class="cancel" data-close>Отменить</button></div>
+    </div>`);
+  sheet.addEventListener('click', async e => {
+    const a = e.target.closest('[data-a]')?.dataset.a;
+    if (!a) return;
+    close();
+    if (a === 'delete') {
+      if (!confirm('Удалить заметку? Это действие нельзя отменить.')) return;
+      await db.remove(note.id);
+      await reload();
+      location.hash = '#/';
+    }
+    if (a === 'rename') {
+      const t = prompt('Название заметки', note.title);
+      if (t && t.trim()) { note.title = t.trim(); await db.put(note); await reload(); renderNote(note.id); }
+    }
+    if (a === 'folder') {
+      const t = prompt(`Папка (сейчас: ${note.topic})`, note.topic);
+      if (t && t.trim()) { note.topic = t.trim(); await db.put(note); await reload(); renderNote(note.id); }
+    }
+  });
+}
+
+// Напоминание: событие календаря (.ics) — работает на iPhone, Mac, Android и Windows без сервера.
+function openRemind(note) {
+  const d = new Date();
+  d.setDate(d.getDate() + ((6 - d.getDay() + 7) % 7 || 7));
+  d.setHours(10, 0, 0, 0);
+  const local = new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  const { sheet, close } = openSheet(`
+    <div class="sheet-head">
+      <button class="nav-btn" data-close>Отменить</button>
+      <h2>Напомнить</h2>
+      <button class="nav-btn bold" data-save>Готово</button>
+    </div>
+    <label class="field"><input type="datetime-local" value="${local}" data-when></label>
+    <p class="footnote">Событие с напоминанием добавится в ваш Календарь — уведомление придёт даже без интернета.</p>`);
+  sheet.querySelector('[data-save]').addEventListener('click', async () => {
+    const when = new Date(sheet.querySelector('[data-when]').value);
+    if (isNaN(when)) return;
+    downloadIcs(note, when);
+    note.remindAt = when.getTime();
+    await db.put(note);
+    await reload();
+    close();
+    renderNote(note.id);
+  });
+}
+
+function downloadIcs(note, when) {
+  const stamp = dt => dt.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const escIcs = s => String(s).replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/[,;]/g, m => '\\' + m);
+  const desc = [note.summary, ...(note.checklist || []).map(c => `☐ ${c.text}`)].join('\n');
+  const ics = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Vyzhimka//RU', 'BEGIN:VEVENT',
+    `UID:${note.id}-${when.getTime()}@vyzhimka`, `DTSTAMP:${stamp(new Date())}`,
+    `DTSTART:${stamp(when)}`, `DTEND:${stamp(new Date(when.getTime() + 30 * 6e4))}`,
+    `SUMMARY:${escIcs(note.title)}`, `DESCRIPTION:${escIcs(desc)}`,
+    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${escIcs(note.title)}`, 'TRIGGER:PT0M', 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR',
+  ].join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' }));
+  a.download = 'напоминание.ics';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+// ---------- Настройки ----------
+function openSettings() {
+  const s = settings.get();
+  const seg = (name, value, options) => `<div class="segmented" data-seg="${name}">
+    ${options.map(([v, l]) => `<button type="button" data-v="${v}" class="${v === value ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+  const { sheet, close } = openSheet(`
+    <div class="sheet-head">
+      <span></span><h2>Настройки</h2>
+      <button class="nav-btn bold" data-save>Готово</button>
+    </div>
+    <span class="field-label">Ключ DeepSeek API</span>
+    <label class="field"><input type="password" autocomplete="off" spellcheck="false" placeholder="sk-…" value="${esc(s.apiKey)}" data-key></label>
+    <p class="footnote">Ключ хранится только на этом устройстве и отправляется напрямую в DeepSeek. Получить ключ: <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener">platform.deepseek.com</a></p>
+
+    <span class="field-label">Распознавание речи</span>
+    ${seg('whisperSize', s.whisperSize, [['tiny', 'Быстро<small>40 МБ</small>'], ['base', 'Обычно<small>80 МБ</small>'], ['small', 'Точно<small>250 МБ</small>']])}
+    <p class="footnote">Модель загружается один раз при первом рилсе с речью и работает прямо на устройстве.</p>
+
+    <span class="field-label">Язык речи в рилсах</span>
+    ${seg('speechLang', s.speechLang, [['auto', 'Авто'], ['russian', 'Русский'], ['english', 'English']])}
+
+    <span class="field-label">Язык заметок</span>
+    ${seg('noteLang', s.noteLang, [['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська']])}
+  `);
+  const values = { ...s };
+  sheet.querySelectorAll('[data-seg]').forEach(g => g.addEventListener('click', e => {
+    const b = e.target.closest('[data-v]');
+    if (!b) return;
+    g.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+    values[g.dataset.seg] = b.dataset.v;
+  }));
+  sheet.querySelector('[data-save]').addEventListener('click', () => {
+    values.apiKey = sheet.querySelector('[data-key]').value.trim();
+    settings.set(values);
+    close();
+    toast('Сохранено');
+  });
+}
+
+// ---------- Добавление рилса ----------
+function openAddSheet(prefill = {}) {
+  let file = prefill.file || null;
+  const { sheet, close } = openSheet(`
+    <div class="sheet-head">
+      <button class="nav-btn" data-close>Отменить</button>
+      <h2>Новый рилс</h2>
+      <button class="nav-btn bold" data-go disabled>Создать</button>
+    </div>
+    <label class="dropzone" data-drop>
+      <input type="file" accept="video/*" hidden data-file>
+      <div data-empty>
+        ${icon('film')}
+        <div><b>Выберите видео</b></div>
+        <div style="font-size:15px">Сохранённый рилс или запись экрана</div>
+      </div>
+    </label>
+    <span class="field-label">Подпись к рилсу — по желанию</span>
+    <label class="field"><textarea placeholder="Скопируйте описание из Instagram — в нём часто есть рецепт или список" data-caption>${esc(prefill.text || '')}</textarea></label>
+    <div style="margin-top:22px"><button class="btn" data-go disabled>Создать заметку</button></div>
+    <p class="footnote" data-hint></p>`);
+
+  const drop = sheet.querySelector('[data-drop]');
+  const input = sheet.querySelector('[data-file]');
+  const goBtns = sheet.querySelectorAll('[data-go]');
+  const hint = sheet.querySelector('[data-hint]');
+
+  const setFile = f => {
+    if (!f) return;
+    if (!f.type.startsWith('video/') && !/\.(mp4|mov|m4v|webm)$/i.test(f.name)) { hint.textContent = 'Это не видео. Выберите файл MP4 или MOV.'; return; }
+    file = f;
+    drop.innerHTML = `<video src="${URL.createObjectURL(f)}" muted playsinline controls></video><div style="font-size:13px">${esc(f.name)} · ${(f.size / 1048576).toFixed(1)} МБ</div>`;
+    goBtns.forEach(b => (b.disabled = false));
+    hint.textContent = settings.get().apiKey ? '' : 'Сначала добавьте ключ DeepSeek в настройках (шестерёнка вверху).';
+  };
+  input.addEventListener('change', () => setFile(input.files[0]));
+  drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('drag'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
+  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('drag'); setFile(e.dataTransfer.files[0]); });
+  drop.addEventListener('click', e => { if (file && e.target.tagName === 'VIDEO') e.preventDefault(); });
+  if (file) setFile(file);
+
+  goBtns.forEach(b => b.addEventListener('click', () => {
+    if (!file) return;
+    if (!settings.get().apiKey) { close(); openSettings(); return; }
+    const caption = sheet.querySelector('[data-caption]').value;
+    close();
+    runProcessing(file, caption);
+  }));
+}
+
+// Показывает ход обработки в отдельном листе; лист можно закрыть — обработка продолжится в списке.
+async function runProcessing(file, caption) {
+  const jobId = `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const job = { name: file.name.replace(/\.[^.]+$/, '') || 'Рилс', stage: 'Готовлю видео…' };
+  state.processing.set(jobId, job);
+
+  const steps = [
+    ['frames', 'Ключевые кадры'],
+    ['ocr', 'Текст на кадрах'],
+    ['speech', 'Речь'],
+    ['note', 'Заметка'],
+  ];
+  const { sheet, close } = openSheet(`
+    <div class="sheet-head"><span></span><h2>Делаю заметку</h2><button class="nav-btn bold" data-close>Скрыть</button></div>
+    <div class="steps">${steps.map(([k, l]) => `
+      <div class="step" data-step="${k}">
+        <span class="st">${icon('circle')}</span>
+        <div class="lbl">${l}<div class="info" data-info></div><div class="bar hidden"><i></i></div></div>
+      </div>`).join('')}</div>
+    <p class="footnote">Можно скрыть этот экран — заметка появится в списке, когда будет готова.</p>
+    <div data-error></div>`, { onClose: () => { if (location.hash === '' || location.hash === '#/') renderList(); } });
+
+  const stepEl = k => sheet.querySelector(`[data-step="${k}"]`);
+  const setStep = (k, status, info, progress) => {
+    const el = stepEl(k);
+    el.classList.remove('active', 'done', 'error');
+    if (status) el.classList.add(status);
+    el.querySelector('.st').innerHTML = icon(status === 'done' ? 'check' : status === 'error' ? 'x' : status === 'active' ? 'spinner' : 'circle');
+    if (status === 'active') el.querySelector('.st svg').style.animation = 'spin .9s linear infinite';
+    if (info != null) el.querySelector('[data-info]').textContent = info;
+    const bar = el.querySelector('.bar');
+    bar.classList.toggle('hidden', progress == null);
+    if (progress != null) bar.querySelector('i').style.width = `${Math.round(progress * 100)}%`;
+  };
+  const stage = text => { job.stage = text; if (!location.hash.startsWith('#/note/')) refreshListSoft(); };
+
+  const s = settings.get();
+  let video;
+  try {
+    // 1. Кадры
+    setStep('frames', 'active', '', 0);
+    stage('Ищу ключевые кадры…');
+    video = await loadVideo(file);
+    const frames = await extractKeyFrames(video, p => setStep('frames', 'active', null, p));
+    setStep('frames', 'done', `${frames.length} ${plural(frames.length, 'кадр', 'кадра', 'кадров')}`);
+
+    // 2. Текст на кадрах
+    setStep('ocr', 'active', 'Загружаю распознавание текста…', 0);
+    stage('Читаю текст на кадрах…');
+    try {
+      await readFramesText(frames, p => setStep('ocr', 'active', p < 0.2 ? 'Загружаю распознавание текста…' : 'Читаю…', p));
+      const withText = frames.filter(f => f.ocr).length;
+      setStep('ocr', 'done', withText ? `Текст найден на ${withText} ${plural(withText, 'кадре', 'кадрах', 'кадрах')}` : 'Текста на кадрах нет');
+    } catch (err) {
+      setStep('ocr', 'error', 'Пропущено: ' + err.message);
+    }
+
+    // 3. Речь
+    setStep('speech', 'active', 'Извлекаю звук…');
+    stage('Слушаю речь…');
+    let transcript = [];
+    try {
+      const audio = await extractAudio(file);
+      if (!audio) setStep('speech', 'done', 'Речи нет — только музыка или тишина');
+      else {
+        const language = s.speechLang === 'auto'
+          ? guessSpeechLanguage([caption, ...frames.map(f => f.ocr)].join(' '))
+          : s.speechLang;
+        transcript = await transcribe(audio, { size: s.whisperSize, language }, ev => {
+          if (ev.type === 'download') setStep('speech', 'active', `Загружаю модель речи (один раз) · ${Math.round(ev.loaded / 1048576)} из ${Math.round(ev.total / 1048576)} МБ`, ev.loaded / ev.total);
+          if (ev.type === 'transcribing') setStep('speech', 'active', 'Распознаю речь…');
+        });
+        setStep('speech', 'done', transcript.length ? `${transcript.reduce((n, c) => n + c.text.split(/\s+/).length, 0)} слов` : 'Речь не распознана');
+      }
+    } catch (err) {
+      setStep('speech', 'error', 'Пропущено: ' + err.message);
+    }
+
+    // 4. Заметка
+    setStep('note', 'active', 'DeepSeek пишет заметку…');
+    stage('Пишу заметку…');
+    const topics = [...new Set(state.notes.map(n => n.topic))];
+    const result = await makeNote({ caption, transcript, frames, topics, noteLang: s.noteLang }, s.apiKey);
+
+    const usedIds = new Set([result.cover, ...result.sections.map(x => x.frame)].filter(Boolean));
+    const note = {
+      id: jobId,
+      created: Date.now(),
+      ...result,
+      checklist: result.checklist.map(text => ({ text, done: false })),
+      frames: frames.filter(f => usedIds.has(f.id)).map(f => ({ id: f.id, t: f.t, blob: f.blob, ocr: f.ocr })),
+      caption: caption.trim(),
+      transcriptText: transcript.map(c => c.text).join(' '),
+      ocrText: frames.map(f => f.ocr).filter(Boolean).join('\n'),
+      sourceName: file.name,
+    };
+    await db.put(note);
+    setStep('note', 'done', 'Готово');
+    state.processing.delete(jobId);
+    await reload();
+    close();
+    location.hash = `#/note/${encodeURIComponent(note.id)}`;
+  } catch (err) {
+    state.processing.delete(jobId);
+    const active = sheet.querySelector('.step.active')?.dataset.step || 'note';
+    setStep(active, 'error', err.message);
+    sheet.querySelector('[data-error]').innerHTML = `<p class="error-text">${esc(err.message)}</p>
+      <button class="btn secondary" style="margin-top:8px" data-retry>Попробовать ещё раз</button>`;
+    sheet.querySelector('[data-retry]').addEventListener('click', () => { close(); runProcessing(file, caption); });
+    refreshListSoft();
+  } finally {
+    if (video) URL.revokeObjectURL(video.src);
+  }
+}
+
+function refreshListSoft() {
+  if (location.hash.startsWith('#/note/')) return;
+  const box = $app.querySelector('[data-list]');
+  if (box) box.innerHTML = processingRows() + filteredNotes().map(noteRow).join('');
+  else renderList();
+}
+
+// ---------- Видео, присланное через «Поделиться» (Android, ПК) ----------
+async function takeSharedFile() {
+  if (!new URLSearchParams(location.search).has('shared')) return;
+  history.replaceState(null, '', location.pathname + location.hash);
+  try {
+    const cache = await caches.open('vyzhimka-shared');
+    const res = await cache.match('shared-file');
+    const textRes = await cache.match('shared-text');
+    const text = textRes ? (await textRes.text()).trim() : '';
+    if (res) {
+      const blob = await res.blob();
+      const name = decodeURIComponent(res.headers.get('x-name') || 'reel.mp4');
+      openAddSheet({ file: new File([blob], name, { type: blob.type || 'video/mp4' }), text });
+    } else if (text) {
+      openAddSheet({ text });
+    }
+    await cache.delete('shared-file');
+    await cache.delete('shared-text');
+  } catch (err) { console.error('Не удалось открыть присланное видео', err); }
+}
+
+// ---------- Старт ----------
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+
+await reload();
+route();
+takeSharedFile();

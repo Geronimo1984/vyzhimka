@@ -411,7 +411,10 @@ async function renderNote(id) {
     const act = el.dataset.act;
     if (act === 'back') history.length > 1 ? history.back() : (location.hash = '#/');
     if (act === 'share') shareNote(note);
-    if (act === 'copy') { await navigator.clipboard.writeText(noteToText(note)); toast('Текст скопирован'); }
+    if (act === 'copy') {
+      try { await navigator.clipboard.writeText(noteToText(note)); toast('Текст скопирован'); }
+      catch { toast('Не удалось скопировать'); }
+    }
     if (act === 'remind') openRemind(note);
     if (act === 'more') openActions(note);
   };
@@ -682,12 +685,15 @@ async function importBackup(file) {
 
   const existing = new Set((await db.all()).map(n => n.id));
   let added = 0, skipped = 0;
-  for (const n of data.notes) {
-    if (!n?.id || existing.has(n.id)) { skipped++; continue; }
+  for (const raw of data.notes) {
+    const n = cleanImportedNote(raw);
+    if (!n || existing.has(n.id)) { skipped++; continue; }
     const frames = [];
-    for (const f of n.frames || []) {
-      const blob = f.image ? await (await fetch(f.image)).blob() : null;
-      frames.push({ id: f.id, t: f.t, ocr: f.ocr || '', blob });
+    for (const f of Array.isArray(raw.frames) ? raw.frames : []) {
+      // Только встроенные картинки: копия не должна ничего скачивать из интернета.
+      const image = typeof f?.image === 'string' && f.image.startsWith('data:image/') ? f.image : null;
+      const blob = image ? await fetch(image).then(r => r.blob()).catch(() => null) : null;
+      frames.push({ id: String(f?.id ?? ''), t: +f?.t || 0, ocr: String(f?.ocr || ''), blob });
     }
     await db.put({ ...n, frames });
     added++;
@@ -698,6 +704,31 @@ async function importBackup(file) {
   toast(added
     ? `Восстановлено: ${added} ${plural(added, 'заметка', 'заметки', 'заметок')}${skipped ? `, ${skipped} уже были` : ''}`
     : 'Все заметки из копии уже есть');
+}
+
+// Заметка из файла копии — только известные поля нужных типов (файл мог быть изменён вручную).
+function cleanImportedNote(n) {
+  if (!n || typeof n !== 'object' || !n.id) return null;
+  const str = v => (v == null ? '' : String(v));
+  return {
+    id: str(n.id),
+    created: +n.created || Date.now(),
+    title: str(n.title) || 'Без названия',
+    topic: str(n.topic) || 'Разное',
+    summary: str(n.summary),
+    sections: (Array.isArray(n.sections) ? n.sections : [])
+      .filter(s => s && typeof s === 'object')
+      .map(s => ({ heading: str(s.heading), text: str(s.text), frame: s.frame ? str(s.frame) : null })),
+    checklist: (Array.isArray(n.checklist) ? n.checklist : [])
+      .filter(c => c && typeof c === 'object' && c.text)
+      .map(c => ({ text: str(c.text), done: !!c.done })),
+    cover: n.cover ? str(n.cover) : null,
+    remindAt: +n.remindAt || undefined,
+    caption: str(n.caption),
+    transcriptText: str(n.transcriptText),
+    ocrText: str(n.ocrText),
+    sourceName: str(n.sourceName),
+  };
 }
 
 // Просим браузер не удалять данные при нехватке места (не спасает от удаления иконки).

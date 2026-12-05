@@ -58,6 +58,7 @@ export async function makeNote(input, apiKey) {
       body: JSON.stringify({
         model: 'deepseek-chat',
         temperature: 0.4,
+        max_tokens: 8000,
         response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: SYSTEM },
@@ -73,6 +74,7 @@ export async function makeNote(input, apiKey) {
   if (res.status === 429) throw new Error('DeepSeek просит подождать. Попробуйте через минуту');
   if (!res.ok) throw new Error(`DeepSeek ответил ошибкой ${res.status}`);
   const data = await res.json();
+  if (data.choices?.[0]?.finish_reason === 'length') throw new Error('Заметка получилась слишком длинной и оборвалась. Попробуйте ещё раз');
   const content = data.choices?.[0]?.message?.content || '{}';
   let note;
   try { note = JSON.parse(content); } catch { throw new Error('DeepSeek вернул непонятный ответ, попробуйте ещё раз'); }

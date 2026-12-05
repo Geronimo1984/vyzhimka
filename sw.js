@@ -1,6 +1,6 @@
 // Service worker: работа без сети (оболочка приложения) и приём видео через «Поделиться».
 
-const VERSION = 'v7';
+const VERSION = 'v8';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
   './js/app.js', './js/db.js', './js/pipeline.js', './js/deepseek.js', './js/whisper-worker.js',
@@ -48,8 +48,10 @@ self.addEventListener('fetch', e => {
     e.respondWith(
       fetch(e.request, { cache: 'no-cache' })
         .then(res => {
-          const copy = res.clone();
-          caches.open(`shell-${VERSION}`).then(c => c.put(e.request, copy));
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(`shell-${VERSION}`).then(c => c.put(e.request, copy));
+          }
           return res;
         })
         .catch(() => caches.match(e.request, { ignoreSearch: true }))

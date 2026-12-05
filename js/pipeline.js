@@ -13,6 +13,16 @@ const FRAME_WIDTH = 720;       // ширина сохраняемого кадр
 
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
+// Обещание с ограничением по времени: если браузер «молчит», не висим вечно
+// (рилсы обрабатываются по очереди, и одно зависшее видео остановило бы все следующие).
+function withTimeout(promise, ms, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 // Открывает видео в скрытом <video> и ждёт метаданных.
 export async function loadVideo(file) {
   const video = document.createElement('video');
@@ -20,22 +30,31 @@ export async function loadVideo(file) {
   video.playsInline = true;
   video.preload = 'auto';
   video.src = URL.createObjectURL(file);
-  await new Promise((resolve, reject) => {
-    video.onloadeddata = resolve;
-    video.onerror = () => reject(new Error('Браузер не смог открыть это видео'));
-  });
-  if (!isFinite(video.duration)) {
-    // У записей экрана и webm длительность иногда неизвестна до перемотки в конец.
-    video.currentTime = 1e7;
-    await new Promise(r => { video.ontimeupdate = () => { video.ontimeupdate = null; r(); }; });
+  try {
+    await withTimeout(new Promise((resolve, reject) => {
+      video.onloadeddata = resolve;
+      video.onerror = () => reject(new Error('Браузер не смог открыть это видео'));
+    }), 30000, 'Видео не открывается. Попробуйте другой файл (MP4 или MOV)');
+    if (!isFinite(video.duration)) {
+      // У записей экрана и webm длительность иногда неизвестна до перемотки в конец.
+      video.currentTime = 1e7;
+      await withTimeout(new Promise(r => { video.ontimeupdate = () => { video.ontimeupdate = null; r(); }; }),
+        15000, 'Не удалось узнать длину видео. Попробуйте другой файл');
+    }
+  } catch (err) {
+    URL.revokeObjectURL(video.src);
+    throw err;
   }
   return video;
 }
 
+// Перемотка; если браузер не сообщил о ней за 5 секунд, берём кадр как есть.
 function seek(video, t) {
   return new Promise(resolve => {
-    const done = () => { video.removeEventListener('seeked', done); resolve(); };
+    let timer;
+    const done = () => { clearTimeout(timer); video.removeEventListener('seeked', done); resolve(); };
     video.addEventListener('seeked', done);
+    timer = setTimeout(done, 5000);
     video.currentTime = Math.min(Math.max(t, 0), Math.max(video.duration - 0.05, 0));
   });
 }

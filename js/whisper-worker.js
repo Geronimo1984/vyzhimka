@@ -1,7 +1,7 @@
 // Распознавание речи Whisper прямо в браузере (Transformers.js).
 // Модель скачивается один раз при первом использовании и дальше берётся из кэша браузера.
 
-import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;

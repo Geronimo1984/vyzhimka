@@ -304,7 +304,7 @@ function installCardHtml() {
   return `
   <div class="install-card">
     <div class="install-head">
-      <img src="icons/icon-192.png" alt="" class="app-ico">
+      <picture><source srcset="icons/icon-dark-192.png" media="(prefers-color-scheme: dark)"><img src="icons/icon-192.png" alt="" class="app-ico"></picture>
       <div>
         <div class="t">Установите «Выжимку»</div>
         <div class="sub">Будет открываться ${p.os === 'mac' ? 'из Dock' : 'с экрана «Домой»'} как обычное приложение — на весь экран и без адресной строки.</div>

@@ -1,10 +1,11 @@
 // Service worker: работа без сети (оболочка приложения) и приём видео через «Поделиться».
 
-const VERSION = 'v3';
+const VERSION = 'v4';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
   './js/app.js', './js/db.js', './js/pipeline.js', './js/deepseek.js', './js/whisper-worker.js',
   './icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png',
+  './icons/icon-dark-192.png', './icons/favicon-64.png', './icons/favicon-dark-64.png',
 ];
 
 self.addEventListener('install', e => {

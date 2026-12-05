@@ -1,8 +1,13 @@
 // Обработка видео в браузере: ключевые кадры, текст на кадрах (OCR), речь (Whisper).
 
-const SAMPLE_LIMIT = 160;      // сколько кадров максимум просматриваем для поиска смены сцен
-const SCENE_DIFF = 22;         // порог отличия кадров (0–255), выше — новая сцена
-const MAX_FRAMES = 14;         // сколько ключевых кадров передаём дальше
+// На телефоне просматриваем меньше кадров и читаем текст с уменьшенных картинок:
+// перемотка видео и распознавание — основная нагрузка на процессор (нагрев, подтормаживания).
+export const IS_MOBILE = /iPhone|iPad|iPod|Android/.test(navigator.userAgent)
+  || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const SAMPLE_LIMIT = IS_MOBILE ? 60 : 160;  // сколько кадров максимум просматриваем для поиска смены сцен
+const SCENE_DIFF = 22;                      // порог отличия кадров (0–255), выше — новая сцена
+const MAX_FRAMES = IS_MOBILE ? 10 : 14;     // сколько ключевых кадров передаём дальше
+const OCR_WIDTH = IS_MOBILE ? 480 : 640;    // ширина кадра для распознавания текста
 const MIN_SCENE_SEC = 0.7;     // слишком короткие сцены (переходы) пропускаем
 const FRAME_WIDTH = 720;       // ширина сохраняемого кадра
 
@@ -73,7 +78,7 @@ function captureFrame(video) {
 // Делит видео на сцены и берёт по кадру из середины каждой сцены.
 export async function extractKeyFrames(video, onProgress) {
   const duration = video.duration;
-  const step = Math.max(0.4, duration / SAMPLE_LIMIT);
+  const step = Math.max(IS_MOBILE ? 0.6 : 0.4, duration / SAMPLE_LIMIT);
   const probe = document.createElement('canvas');
   const scenes = [];
   let prev = null, sceneStart = 0;
@@ -86,6 +91,7 @@ export async function extractKeyFrames(video, onProgress) {
     }
     prev = fp;
     onProgress?.(Math.min(0.6, (t / duration) * 0.6));
+    if (IS_MOBILE) await wait(8); // даём телефону «передохнуть» между перемотками
   }
   scenes.push({ start: sceneStart, end: duration });
 
@@ -114,8 +120,8 @@ export async function extractKeyFrames(video, onProgress) {
     const t = s.start === s.end ? s.start : s.start + (s.end - s.start) / 2;
     await seek(video, t);
     await wait(30);
-    const { blob, canvas } = await captureFrame(video);
-    frames.push({ id: `f${i + 1}`, t: Math.round(t * 10) / 10, blob, canvas, ocr: '' });
+    const { blob } = await captureFrame(video);
+    frames.push({ id: `f${i + 1}`, t: Math.round(t * 10) / 10, blob, ocr: '' });
     onProgress?.(0.6 + 0.4 * ((i + 1) / picked.length));
   }
   return frames;
@@ -142,14 +148,27 @@ function cleanOcr(text) {
     .join('\n');
 }
 
+// Уменьшенная копия кадра для OCR: текст в рилсах крупный, а работы в разы меньше.
+async function ocrImage(blob) {
+  const bmp = await createImageBitmap(blob);
+  const scale = Math.min(1, OCR_WIDTH / bmp.width);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bmp.width * scale);
+  canvas.height = Math.round(bmp.height * scale);
+  canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  bmp.close?.();
+  return canvas;
+}
+
 export async function readFramesText(frames, onProgress) {
   const worker = await getOcrWorker(p => onProgress?.(p * 0.2));
   for (let i = 0; i < frames.length; i++) {
     try {
-      const { data } = await worker.recognize(frames[i].canvas);
+      const { data } = await worker.recognize(await ocrImage(frames[i].blob));
       frames[i].ocr = data.confidence >= 45 ? cleanOcr(data.text) : '';
     } catch { frames[i].ocr = ''; }
     onProgress?.(0.2 + 0.8 * ((i + 1) / frames.length));
+    if (IS_MOBILE) await wait(30);
   }
   return frames;
 }
@@ -213,7 +232,10 @@ let whisperWorker = null;
 export function transcribe(audio, { size, language }, onEvent) {
   if (!whisperWorker) whisperWorker = new Worker(new URL('./whisper-worker.js', import.meta.url), { type: 'module' });
   return new Promise((resolve, reject) => {
+    let finished = false; // запоздалые сообщения о загрузке после результата игнорируем
     whisperWorker.onmessage = ({ data }) => {
+      if (finished) return;
+      if (data.type === 'result' || data.type === 'error') finished = true;
       if (data.type === 'download') onEvent?.({ type: 'download', loaded: data.loaded, total: data.total });
       else if (data.type === 'status') onEvent?.({ type: 'transcribing' });
       else if (data.type === 'result') resolve(cleanTranscript(data.chunks, data.text));

@@ -1,6 +1,6 @@
 // Интерфейс «Выжимки»: список заметок, заметка, добавление рилса, настройки.
 
-import { db, settings } from './db.js';
+import { db, jobsDb, settings } from './db.js';
 import { loadVideo, extractKeyFrames, readFramesText, extractAudio, transcribe, guessSpeechLanguage } from './pipeline.js';
 import { makeNote } from './deepseek.js';
 
@@ -154,14 +154,14 @@ function noteRow(n) {
 }
 
 function processingRows() {
-  return [...state.processing.values()].map(p => `
-    <div class="note-row">
-      <div class="thumb" style="display:grid;place-items:center"><span class="progress-dots"></span></div>
+  return [...state.processing.entries()].map(([id, p]) => `
+    <button class="note-row" data-job="${esc(id)}">
+      <div class="thumb" style="display:grid;place-items:center;color:var(--red)">${p.job?.error ? icon('x') : '<span class="progress-dots"></span>'}</div>
       <div class="body">
         <div class="t">${esc(p.name)}</div>
-        <div class="sub">${esc(p.stage)}</div>
+        <div class="sub" ${p.job?.error ? 'style="color:var(--red)"' : ''}>${esc(p.stage)}</div>
       </div>
-    </div>`).join('');
+    </button>`).join('');
 }
 
 function renderList() {
@@ -215,9 +215,10 @@ function renderList() {
 }
 
 $app.addEventListener('click', e => {
-  const el = e.target.closest('[data-open],[data-folder],[data-act]');
+  const el = e.target.closest('[data-open],[data-folder],[data-act],[data-job]');
   if (!el) return;
-  if (el.dataset.open) location.hash = `#/note/${encodeURIComponent(el.dataset.open)}`;
+  if (el.dataset.job) openProgress(el.dataset.job);
+  else if (el.dataset.open) location.hash = `#/note/${encodeURIComponent(el.dataset.open)}`;
   else if (el.dataset.folder) { state.folder = el.dataset.folder; renderList(); }
   else if (el.dataset.act === 'add') openAddSheet();
   else if (el.dataset.act === 'settings') openSettings();
@@ -561,7 +562,7 @@ function openSettings() {
     <p class="footnote">Ключ хранится только на этом устройстве и отправляется напрямую в DeepSeek. Получить ключ: <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener">platform.deepseek.com</a></p>
 
     <span class="field-label">Распознавание речи</span>
-    ${seg('whisperSize', s.whisperSize, [['tiny', 'Быстро<small>40 МБ</small>'], ['base', 'Обычно<small>80 МБ</small>'], ['small', 'Точно<small>250 МБ</small>']])}
+    ${seg('whisperSize', s.whisperSize, [['tiny', 'Быстро<small>≈50 МБ</small>'], ['base', 'Обычно<small>≈100 МБ</small>'], ['small', 'Точно<small>≈300 МБ</small>']])}
     <p class="footnote">Модель загружается один раз при первом рилсе с речью и работает прямо на устройстве.</p>
 
     <span class="field-label">Язык речи в рилсах</span>
@@ -637,123 +638,258 @@ function openAddSheet(prefill = {}) {
     if (!settings.get().apiKey) { close(); openSettings(); return; }
     const caption = sheet.querySelector('[data-caption]').value;
     close();
-    runProcessing(file, caption);
+    enqueue(newJob(file, caption));
   }));
 }
 
-// Показывает ход обработки в отдельном листе; лист можно закрыть — обработка продолжится в списке.
-async function runProcessing(file, caption) {
-  const jobId = `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-  const job = { name: file.name.replace(/\.[^.]+$/, '') || 'Рилс', stage: 'Готовлю видео…' };
-  state.processing.set(jobId, job);
+// ---------- Обработка рилсов: очередь с сохранением прогресса ----------
+// Каждый готовый шаг (кадры, текст, речь) сохраняется в IndexedDB. Если телефон выгрузит
+// свёрнутую вкладку, обработка продолжится с того же шага при следующем открытии приложения.
+// Рилсы обрабатываются по одному, чтобы не перегревать телефон.
 
-  const steps = [
-    ['frames', 'Ключевые кадры'],
-    ['ocr', 'Текст на кадрах'],
-    ['speech', 'Речь'],
-    ['note', 'Заметка'],
-  ];
+let queue = Promise.resolve();
+let progressSheet = null;     // открытый лист хода обработки: { jobId, sheet, close }
+let wakeLock = null;
+
+const STEPS = [
+  ['frames', 'Ключевые кадры'],
+  ['ocr', 'Текст на кадрах'],
+  ['speech', 'Речь'],
+  ['note', 'Заметка'],
+];
+
+// Не даём экрану погаснуть, пока идёт обработка (иначе телефон остановит вкладку).
+async function keepAwake(on) {
+  try {
+    if (on && !wakeLock && 'wakeLock' in navigator && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch { wakeLock = null; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.processing.size) keepAwake(true);
+});
+
+function newJob(file, caption) {
+  return {
+    id: `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+    created: Date.now(),
+    file,
+    fileName: file.name || 'reel.mp4',
+    fileType: file.type || 'video/mp4',
+    caption: caption || '',
+    frames: null,        // [{ id, t, blob, ocr }] после шага «кадры»
+    ocrDone: false,
+    transcript: null,    // [{ t, text }] после шага «речь»
+    steps: {},           // статусы шагов для экрана прогресса: { frames: { status, info } }
+    error: null,
+  };
+}
+
+function enqueue(job, { showSheet = true } = {}) {
+  state.processing.set(job.id, { name: job.fileName.replace(/\.[^.]+$/, '') || 'Рилс', stage: 'В очереди…', job });
+  refreshListSoft();
+  if (showSheet) openProgress(job.id);
+  queue = queue.then(() => processJob(job)).catch(() => {});
+}
+
+// Лист с шагами обработки; его можно закрыть — обработка идёт дальше, строка видна в списке.
+function openProgress(jobId) {
+  const entry = state.processing.get(jobId);
+  if (!entry) return;
+  progressSheet?.close();
   const { sheet, close } = openSheet(`
     <div class="sheet-head"><span></span><h2>Делаю заметку</h2><button class="nav-btn bold" data-close>Скрыть</button></div>
-    <div class="steps">${steps.map(([k, l]) => `
+    <div class="steps">${STEPS.map(([k, l]) => `
       <div class="step" data-step="${k}">
         <span class="st">${icon('circle')}</span>
         <div class="lbl">${l}<div class="info" data-info></div><div class="bar hidden"><i></i></div></div>
       </div>`).join('')}</div>
-    <p class="footnote">Можно скрыть этот экран — заметка появится в списке, когда будет готова.</p>
-    <div data-error></div>`, { onClose: () => { if (location.hash === '' || location.hash === '#/') renderList(); } });
+    <p class="footnote">Не закрывайте приложение примерно минуту. Если свернёте — обработка продолжится с того же места, когда вернётесь.</p>
+    <div data-error></div>`, { onClose: () => { if (progressSheet?.jobId === jobId) progressSheet = null; refreshListSoft(); } });
+  progressSheet = { jobId, sheet, close };
+  for (const [k, st] of Object.entries(entry.job.steps)) paintStep(sheet, k, st);
+  if (entry.job.error) paintError(entry.job);
+}
 
-  const stepEl = k => sheet.querySelector(`[data-step="${k}"]`);
+function paintStep(sheet, k, { status, info, progress }) {
+  const el = sheet.querySelector(`[data-step="${k}"]`);
+  if (!el) return;
+  el.classList.remove('active', 'done', 'error');
+  if (status) el.classList.add(status);
+  el.querySelector('.st').innerHTML = icon(status === 'done' ? 'check' : status === 'error' ? 'x' : status === 'active' ? 'spinner' : 'circle');
+  if (status === 'active') el.querySelector('.st svg').style.animation = 'spin .9s linear infinite';
+  if (info != null) el.querySelector('[data-info]').textContent = info;
+  const bar = el.querySelector('.bar');
+  bar.classList.toggle('hidden', progress == null);
+  if (progress != null) bar.querySelector('i').style.width = `${Math.round(progress * 100)}%`;
+}
+
+function paintError(job) {
+  if (progressSheet?.jobId !== job.id) return;
+  const box = progressSheet.sheet.querySelector('[data-error]');
+  box.innerHTML = `<p class="error-text">${esc(job.error)}</p>
+    <div style="display:flex;gap:8px;margin-top:8px">
+      <button class="btn secondary" data-retry>Попробовать ещё раз</button>
+      <button class="btn danger" data-drop-job>Удалить</button>
+    </div>`;
+  box.querySelector('[data-retry]').addEventListener('click', () => retryJob(job.id));
+  box.querySelector('[data-drop-job]').addEventListener('click', () => dropJob(job.id));
+}
+
+async function retryJob(id) {
+  const entry = state.processing.get(id);
+  if (!entry) return;
+  const job = entry.job;
+  job.error = null;
+  for (const k of Object.keys(job.steps)) if (job.steps[k].status === 'error') delete job.steps[k];
+  await jobsDb.put(job);
+  progressSheet?.close();
+  state.processing.delete(id);
+  enqueue(job);
+}
+
+async function dropJob(id) {
+  progressSheet?.close();
+  state.processing.delete(id);
+  await jobsDb.remove(id);
+  refreshListSoft();
+}
+
+async function processJob(job) {
+  const entry = state.processing.get(job.id);
+  if (!entry) return;
   const setStep = (k, status, info, progress) => {
-    const el = stepEl(k);
-    el.classList.remove('active', 'done', 'error');
-    if (status) el.classList.add(status);
-    el.querySelector('.st').innerHTML = icon(status === 'done' ? 'check' : status === 'error' ? 'x' : status === 'active' ? 'spinner' : 'circle');
-    if (status === 'active') el.querySelector('.st svg').style.animation = 'spin .9s linear infinite';
-    if (info != null) el.querySelector('[data-info]').textContent = info;
-    const bar = el.querySelector('.bar');
-    bar.classList.toggle('hidden', progress == null);
-    if (progress != null) bar.querySelector('i').style.width = `${Math.round(progress * 100)}%`;
+    if (status === 'active' && job.steps[k]?.status === 'done') return; // готовый шаг не «откатываем»
+    job.steps[k] = { status, info: info ?? job.steps[k]?.info ?? '', progress };
+    if (progressSheet?.jobId === job.id) paintStep(progressSheet.sheet, k, job.steps[k]);
   };
-  const stage = text => { job.stage = text; if (!location.hash.startsWith('#/note/')) refreshListSoft(); };
+  const stage = text => { entry.stage = text; refreshListSoft(); };
+  const save = () => jobsDb.put({ ...job, steps: Object.fromEntries(Object.entries(job.steps).map(([k, v]) => [k, { ...v, progress: undefined }])) });
 
   const s = settings.get();
+  const file = job.file instanceof File ? job.file : new File([job.file], job.fileName, { type: job.fileType });
   let video;
+  await keepAwake(true);
   try {
+    await save();
+
     // 1. Кадры
-    setStep('frames', 'active', '', 0);
-    stage('Ищу ключевые кадры…');
-    video = await loadVideo(file);
-    const frames = await extractKeyFrames(video, p => setStep('frames', 'active', null, p));
-    setStep('frames', 'done', `${frames.length} ${plural(frames.length, 'кадр', 'кадра', 'кадров')}`);
+    if (!job.frames) {
+      setStep('frames', 'active', '', 0);
+      stage('Ищу ключевые кадры…');
+      video = await loadVideo(file);
+      job.frames = await extractKeyFrames(video, p => setStep('frames', 'active', null, p));
+      URL.revokeObjectURL(video.src);
+      video = null;
+      setStep('frames', 'done', `${job.frames.length} ${plural(job.frames.length, 'кадр', 'кадра', 'кадров')}`);
+      await save();
+    }
+    const frames = job.frames;
 
     // 2. Текст на кадрах
-    setStep('ocr', 'active', 'Загружаю распознавание текста…', 0);
-    stage('Читаю текст на кадрах…');
-    try {
-      await readFramesText(frames, p => setStep('ocr', 'active', p < 0.2 ? 'Загружаю распознавание текста…' : 'Читаю…', p));
-      const withText = frames.filter(f => f.ocr).length;
-      setStep('ocr', 'done', withText ? `Текст найден на ${withText} ${plural(withText, 'кадре', 'кадрах', 'кадрах')}` : 'Текста на кадрах нет');
-    } catch (err) {
-      setStep('ocr', 'error', 'Пропущено: ' + err.message);
+    if (!job.ocrDone) {
+      setStep('ocr', 'active', 'Загружаю распознавание текста…', 0);
+      stage('Читаю текст на кадрах…');
+      try {
+        await readFramesText(frames, p => setStep('ocr', 'active', p < 0.2 ? 'Загружаю распознавание текста…' : 'Читаю…', p));
+        const withText = frames.filter(f => f.ocr).length;
+        setStep('ocr', 'done', withText ? `Текст найден на ${withText} ${plural(withText, 'кадре', 'кадрах', 'кадрах')}` : 'Текста на кадрах нет');
+      } catch (err) {
+        setStep('ocr', 'error', 'Пропущено: ' + err.message);
+      }
+      job.ocrDone = true;
+      await save();
     }
 
     // 3. Речь
-    setStep('speech', 'active', 'Извлекаю звук…');
-    stage('Слушаю речь…');
-    let transcript = [];
-    try {
-      const audio = await extractAudio(file);
-      if (!audio) setStep('speech', 'done', 'Речи нет — только музыка или тишина');
-      else {
-        const language = s.speechLang === 'auto'
-          ? guessSpeechLanguage([caption, ...frames.map(f => f.ocr)].join(' '))
-          : s.speechLang;
-        transcript = await transcribe(audio, { size: s.whisperSize, language }, ev => {
-          if (ev.type === 'download') setStep('speech', 'active', `Загружаю модель речи (один раз) · ${Math.round(ev.loaded / 1048576)} из ${Math.round(ev.total / 1048576)} МБ`, ev.loaded / ev.total);
-          if (ev.type === 'transcribing') setStep('speech', 'active', 'Распознаю речь…');
-        });
-        setStep('speech', 'done', transcript.length ? `${transcript.reduce((n, c) => n + c.text.split(/\s+/).length, 0)} слов` : 'Речь не распознана');
+    if (!job.transcript) {
+      setStep('speech', 'active', 'Извлекаю звук…');
+      stage('Слушаю речь…');
+      let transcript = [];
+      try {
+        const audio = await extractAudio(file);
+        if (!audio) setStep('speech', 'done', 'Речи нет — только музыка или тишина');
+        else {
+          const language = s.speechLang === 'auto'
+            ? guessSpeechLanguage([job.caption, ...frames.map(f => f.ocr)].join(' '))
+            : s.speechLang;
+          transcript = await transcribe(audio, { size: s.whisperSize, language }, ev => {
+            if (ev.type === 'download') setStep('speech', 'active', `Загружаю модель речи (один раз) · ${Math.round(ev.loaded / 1048576)} из ${Math.round(ev.total / 1048576)} МБ`, ev.loaded / ev.total);
+            if (ev.type === 'transcribing') setStep('speech', 'active', 'Распознаю речь…');
+          });
+          setStep('speech', 'done', transcript.length ? `${transcript.reduce((n, c) => n + c.text.split(/\s+/).length, 0)} слов` : 'Речь не распознана');
+        }
+      } catch (err) {
+        setStep('speech', 'error', 'Пропущено: ' + err.message);
       }
-    } catch (err) {
-      setStep('speech', 'error', 'Пропущено: ' + err.message);
+      job.transcript = transcript;
+      await save();
     }
 
     // 4. Заметка
     setStep('note', 'active', 'DeepSeek пишет заметку…');
     stage('Пишу заметку…');
     const topics = [...new Set(state.notes.map(n => n.topic))];
-    const result = await makeNote({ caption, transcript, frames, topics, noteLang: s.noteLang }, s.apiKey);
+    const result = await makeNote({ caption: job.caption, transcript: job.transcript, frames, topics, noteLang: s.noteLang }, s.apiKey);
 
     const usedIds = new Set([result.cover, ...result.sections.map(x => x.frame)].filter(Boolean));
     const note = {
-      id: jobId,
+      id: job.id,
       created: Date.now(),
       ...result,
       checklist: result.checklist.map(text => ({ text, done: false })),
       frames: frames.filter(f => usedIds.has(f.id)).map(f => ({ id: f.id, t: f.t, blob: f.blob, ocr: f.ocr })),
-      caption: caption.trim(),
-      transcriptText: transcript.map(c => c.text).join(' '),
+      caption: job.caption.trim(),
+      transcriptText: job.transcript.map(c => c.text).join(' '),
       ocrText: frames.map(f => f.ocr).filter(Boolean).join('\n'),
-      sourceName: file.name,
+      sourceName: job.fileName,
     };
     await db.put(note);
+    await jobsDb.remove(job.id);
     setStep('note', 'done', 'Готово');
-    state.processing.delete(jobId);
+    state.processing.delete(job.id);
     await reload();
-    close();
-    location.hash = `#/note/${encodeURIComponent(note.id)}`;
+    if (progressSheet?.jobId === job.id) {
+      progressSheet.close();
+      location.hash = `#/note/${encodeURIComponent(note.id)}`;
+    } else {
+      toast(`Заметка готова: ${note.title}`);
+      refreshListSoft();
+    }
   } catch (err) {
-    state.processing.delete(jobId);
-    const active = sheet.querySelector('.step.active')?.dataset.step || 'note';
+    const active = Object.entries(job.steps).find(([, v]) => v.status === 'active')?.[0] || 'note';
     setStep(active, 'error', err.message);
-    sheet.querySelector('[data-error]').innerHTML = `<p class="error-text">${esc(err.message)}</p>
-      <button class="btn secondary" style="margin-top:8px" data-retry>Попробовать ещё раз</button>`;
-    sheet.querySelector('[data-retry]').addEventListener('click', () => { close(); runProcessing(file, caption); });
+    job.error = err.message;
+    entry.stage = `Ошибка: ${err.message}`;
+    await save().catch(() => {});
+    paintError(job);
     refreshListSoft();
   } finally {
     if (video) URL.revokeObjectURL(video.src);
+    if (![...state.processing.values()].some(e => !e.job.error && e.job.id !== job.id)) keepAwake(false);
   }
+}
+
+// При запуске приложения: продолжаем незаконченные обработки, ошибки показываем в списке.
+async function resumeJobs() {
+  const pending = await jobsDb.all().catch(() => []);
+  if (!pending.length) return;
+  let resumed = 0;
+  for (const job of pending) {
+    if (job.error) {
+      state.processing.set(job.id, { name: job.fileName.replace(/\.[^.]+$/, '') || 'Рилс', stage: `Ошибка: ${job.error}`, job });
+      continue;
+    }
+    enqueue(job, { showSheet: false });
+    resumed++;
+  }
+  refreshListSoft();
+  if (resumed) toast(resumed === 1 ? 'Продолжаю обработку рилса' : `Продолжаю обработку: ${resumed}`);
 }
 
 function refreshListSoft() {
@@ -791,4 +927,5 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 
 await reload();
 route();
+resumeJobs();
 takeSharedFile();

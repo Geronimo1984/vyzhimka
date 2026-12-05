@@ -1,6 +1,6 @@
 // Service worker: работа без сети (оболочка приложения) и приём видео через «Поделиться».
 
-const VERSION = 'v5';
+const VERSION = 'v6';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
   './js/app.js', './js/db.js', './js/pipeline.js', './js/deepseek.js', './js/whisper-worker.js',

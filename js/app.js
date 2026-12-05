@@ -26,6 +26,11 @@ const ICONS = {
   copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 9.2-9.2M17 6l3 3M15 8l2 2"/>',
+  plusSquare: '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8v8M8 12h8"/>',
+  dots: '<circle cx="12" cy="5" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="19" r="1" fill="currentColor"/>',
+  monitorDown: '<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 7v6M9.5 10.5 12 13l2.5-2.5"/>',
+  dock: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M6 16h12"/>',
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
 };
 const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -175,6 +180,7 @@ function renderList() {
       </div>
     </div>
     <h1 class="large-title">Заметки</h1>
+    ${installCardHtml()}
     ${hasAny ? `
     <label class="search">${icon('search')}<input type="search" placeholder="Поиск" value="${esc(state.query)}" data-search></label>
     ${folders.length > 1 ? `<div class="chips">
@@ -215,7 +221,124 @@ $app.addEventListener('click', e => {
   else if (el.dataset.folder) { state.folder = el.dataset.folder; renderList(); }
   else if (el.dataset.act === 'add') openAddSheet();
   else if (el.dataset.act === 'settings') openSettings();
+  else if (el.dataset.act === 'install') installNow();
+  else if (el.dataset.act === 'install-help') openInstallHelp();
+  else if (el.dataset.act === 'install-later') { localStorage.setItem(INSTALL_DISMISS_KEY, String(Date.now())); renderList(); }
 });
+
+// ---------- Подсказка «Установите на экран „Домой“» ----------
+// Показывается в браузере (не в установленном приложении); шаги зависят от устройства и браузера.
+
+const INSTALL_DISMISS_KEY = 'vyzhimka.installDismissed';
+const INSTALL_DISMISS_DAYS = 14;
+let deferredInstall = null;
+
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  deferredInstall = e;
+  if (!location.hash.startsWith('#/note/')) renderList();
+});
+window.addEventListener('appinstalled', () => { deferredInstall = null; toast('Приложение установлено'); renderList(); });
+
+function isInstalled() {
+  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+
+function detectPlatform() {
+  const ua = navigator.userAgent;
+  const iPadOs = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
+  if (/iPhone|iPod/.test(ua)) return { os: 'ios', device: 'iPhone', browser: /CriOS|FxiOS|EdgiOS|YaBrowser/.test(ua) ? 'other' : 'safari' };
+  if (/iPad/.test(ua) || iPadOs) return { os: 'ios', device: 'iPad', browser: /CriOS|FxiOS|EdgiOS|YaBrowser/.test(ua) ? 'other' : 'safari' };
+  if (/Android/.test(ua)) return { os: 'android', device: 'телефон', browser: /SamsungBrowser/.test(ua) ? 'samsung' : /Firefox/.test(ua) ? 'firefox' : 'chrome' };
+  if (/Macintosh/.test(ua)) return { os: 'mac', device: 'Mac', browser: /Chrome|Chromium|Edg\//.test(ua) ? 'chrome' : /Firefox/.test(ua) ? 'firefox' : 'safari' };
+  return { os: 'desktop', device: 'компьютер', browser: /Firefox/.test(ua) ? 'firefox' : 'chrome' };
+}
+
+// Шаги установки: [иконка, текст]. Пустой список — установить нельзя (например, Firefox на ПК).
+function installSteps() {
+  const p = detectPlatform();
+  if (p.os === 'ios') {
+    const where = p.browser === 'safari' ? 'внизу экрана' : 'в адресной строке';
+    return [
+      ['share', `Нажмите «Поделиться» ${where}`],
+      ['plusSquare', 'Пролистайте вниз и выберите «На экран „Домой“»'],
+      ['check', 'Нажмите «Добавить» — иконка «Выжимки» появится на экране'],
+    ];
+  }
+  if (p.os === 'android') {
+    if (p.browser === 'samsung') return [
+      ['menu', 'Нажмите меню ☰ внизу экрана'],
+      ['plusSquare', 'Выберите «Добавить страницу на» → «Главный экран»'],
+    ];
+    return [
+      ['dots', 'Нажмите меню ⋮ в правом верхнем углу'],
+      ['plusSquare', 'Выберите «Установить приложение» или «Добавить на главный экран»'],
+      ['check', 'Подтвердите — иконка появится на главном экране'],
+    ];
+  }
+  if (p.os === 'mac' && p.browser === 'safari') return [
+    ['share', 'Нажмите «Поделиться» справа вверху (или откройте меню «Файл»)'],
+    ['dock', 'Выберите «Добавить в Dock»'],
+    ['check', 'Нажмите «Добавить» — «Выжимка» откроется отдельным окном'],
+  ];
+  if (p.browser === 'firefox') return [];
+  return [
+    ['monitorDown', 'Нажмите значок установки в правой части адресной строки'],
+    ['dots', 'Или меню ⋮ → «Сохранить и поделиться» → «Установить страницу как приложение»'],
+    ['check', 'Подтвердите «Установить»'],
+  ];
+}
+
+function stepsHtml(steps) {
+  return `<ol class="install-steps">${steps.map(([ic, text], i) => `
+    <li><span class="n">${i + 1}</span><span class="txt">${text}</span><span class="ico">${icon(ic)}</span></li>`).join('')}</ol>`;
+}
+
+function installCardHtml() {
+  if (isInstalled()) return '';
+  const dismissed = +localStorage.getItem(INSTALL_DISMISS_KEY) || 0;
+  if (Date.now() - dismissed < INSTALL_DISMISS_DAYS * 864e5) return '';
+  const steps = installSteps();
+  if (!steps.length && !deferredInstall) return '';
+  const p = detectPlatform();
+  return `
+  <div class="install-card">
+    <div class="install-head">
+      <img src="icons/icon-192.png" alt="" class="app-ico">
+      <div>
+        <div class="t">Установите «Выжимку»</div>
+        <div class="sub">Будет открываться ${p.os === 'mac' ? 'из Dock' : 'с экрана «Домой»'} как обычное приложение — на весь экран и без адресной строки.</div>
+      </div>
+    </div>
+    ${deferredInstall
+      ? `<button class="btn" data-act="install">${icon('plusSquare')}Установить</button>`
+      : stepsHtml(steps)}
+    <div class="install-foot"><button class="nav-btn" data-act="install-later">Не сейчас</button></div>
+  </div>`;
+}
+
+async function installNow() {
+  if (!deferredInstall) { openInstallHelp(); return; }
+  deferredInstall.prompt();
+  const { outcome } = await deferredInstall.userChoice;
+  deferredInstall = null;
+  if (outcome !== 'accepted') renderList();
+}
+
+function openInstallHelp() {
+  const steps = installSteps();
+  const p = detectPlatform();
+  const { sheet } = openSheet(`
+    <div class="sheet-head"><span></span><h2>Установка</h2><button class="nav-btn bold" data-close>Готово</button></div>
+    ${isInstalled()
+      ? `<div class="notice">«Выжимка» уже установлена и открыта как приложение.</div>`
+      : `${deferredInstall ? `<button class="btn" data-install-now style="margin-bottom:16px">${icon('plusSquare')}Установить</button>` : ''}
+         ${steps.length
+           ? `<p class="footnote" style="margin:0 4px 10px">Как добавить на ${esc(p.device)}:</p>${stepsHtml(steps)}`
+           : `<div class="notice">Этот браузер не умеет устанавливать веб-приложения. Откройте страницу в Safari, Chrome или Edge — или просто добавьте её в закладки.</div>`}`}
+  `);
+  sheet.querySelector('[data-install-now]')?.addEventListener('click', installNow);
+}
 
 // ---------- Заметка ----------
 async function renderNote(id) {
@@ -446,7 +569,12 @@ function openSettings() {
 
     <span class="field-label">Язык заметок</span>
     ${seg('noteLang', s.noteLang, [['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська']])}
+
+    <div class="group" style="margin-top:28px">
+      <button class="cell" data-install-help><span class="ic" style="background:#007aff">${icon('plusSquare')}</span><span class="lbl">Как установить на это устройство</span></button>
+    </div>
   `);
+  sheet.querySelector('[data-install-help]').addEventListener('click', () => { close(); setTimeout(openInstallHelp, 300); });
   const values = { ...s };
   sheet.querySelectorAll('[data-seg]').forEach(g => g.addEventListener('click', e => {
     const b = e.target.closest('[data-v]');

@@ -205,3 +205,22 @@ details.transcript pre { white-space: pre-wrap; font-family: var(--font); font-s
 .action-list .group button + button::before { content: ""; position: absolute; top: 0; left: 0; right: 0; border-top: 0.5px solid var(--sep); }
 .action-list .group button.destructive { color: var(--red); }
 .action-list .group button.cancel { font-weight: 600; }
+
+/* Подсказка об установке */
+.install-card { background: var(--card); border-radius: 14px; padding: 16px; margin-bottom: 18px; }
+.install-head { display: flex; gap: 12px; align-items: flex-start; margin-bottom: 12px; }
+.install-head .app-ico { width: 52px; height: 52px; border-radius: 12px; flex: none; }
+.install-head .t { font-weight: 600; font-size: 17px; }
+.install-head .sub { font-size: 14px; color: var(--label-2); margin-top: 2px; }
+.install-steps { list-style: none; margin: 0; padding: 0; background: var(--card-2); border-radius: 12px; overflow: hidden; }
+.sheet .install-steps { background: var(--card); }
+.install-steps li { display: flex; align-items: center; gap: 12px; padding: 11px 14px; position: relative; font-size: 15px; }
+.install-steps li + li::before { content: ""; position: absolute; top: 0; left: 50px; right: 0; border-top: 0.5px solid var(--sep); }
+.install-steps .n { width: 24px; height: 24px; border-radius: 50%; background: var(--accent-strong); color: #fff; font-size: 13px; font-weight: 600; display: grid; place-items: center; flex: none; }
+.install-steps .txt { flex: 1; }
+.install-steps .ico { color: #007aff; display: grid; }
+@media (prefers-color-scheme: dark) { .install-steps .ico { color: #0a84ff; } }
+.install-steps svg.i.inline { width: 17px; height: 17px; vertical-align: -3px; color: #007aff; }
+.install-card .btn svg.i { width: 20px; height: 20px; }
+.install-foot { display: flex; justify-content: center; margin-top: 6px; }
+.install-foot .nav-btn { font-size: 15px; }

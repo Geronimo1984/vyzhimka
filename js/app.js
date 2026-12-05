@@ -1,7 +1,7 @@
 // Интерфейс «Выжимки»: список заметок, заметка, добавление рилса, настройки.
 
 import { db, jobsDb, settings } from './db.js';
-import { loadVideo, extractKeyFrames, readFramesText, extractAudio, transcribe, guessSpeechLanguage } from './pipeline.js';
+import { loadVideo, extractKeyFrames, readFramesText, extractAudio, transcribe, guessSpeechLanguage, IS_MOBILE } from './pipeline.js';
 import { makeNote } from './deepseek.js';
 
 const $app = document.getElementById('app');
@@ -31,6 +31,7 @@ const ICONS = {
   monitorDown: '<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 7v6M9.5 10.5 12 13l2.5-2.5"/>',
   dock: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M6 16h12"/>',
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  download: '<path d="M12 4v11"/><path d="m8 11 4 4 4-4"/><path d="M5 19h14"/>',
 };
 const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -176,7 +177,7 @@ function renderList() {
       <span></span>
       <span class="title-small">Заметки</span>
       <div class="nav-right">
-        <button class="nav-btn" data-act="settings" aria-label="Настройки">${icon('gear')}</button>
+        <button class="nav-btn gear" data-act="settings" aria-label="Настройки">${icon('gear')}${backupOverdue() ? '<span class="badge" title="Пора сохранить копию заметок"></span>' : ''}</button>
       </div>
     </div>
     <h1 class="large-title">Заметки</h1>
@@ -571,11 +572,30 @@ function openSettings() {
     <span class="field-label">Язык заметок</span>
     ${seg('noteLang', s.noteLang, [['ru', 'Русский'], ['en', 'English'], ['uk', 'Українська']])}
 
+    <span class="field-label">Резервная копия</span>
+    <div class="group">
+      <button class="cell" data-backup-save><span class="ic" style="background:#34c759">${icon('share')}</span><span class="lbl">Сохранить копию заметок</span></button>
+      <button class="cell" data-backup-load><span class="ic" style="background:#5856d6">${icon('download')}</span><span class="lbl">Восстановить из копии</span></button>
+    </div>
+    <input type="file" accept=".json,application/json" hidden data-backup-file>
+    <p class="footnote">${backupStatusHtml()}</p>
+
     <div class="group" style="margin-top:28px">
       <button class="cell" data-install-help><span class="ic" style="background:#007aff">${icon('plusSquare')}</span><span class="lbl">Как установить на это устройство</span></button>
     </div>
   `);
   sheet.querySelector('[data-install-help]').addEventListener('click', () => { close(); setTimeout(openInstallHelp, 300); });
+  sheet.querySelector('[data-backup-save]').addEventListener('click', async () => {
+    if (await exportBackup()) { close(); renderListIfVisible(); }
+  });
+  const backupFile = sheet.querySelector('[data-backup-file]');
+  sheet.querySelector('[data-backup-load]').addEventListener('click', () => backupFile.click());
+  backupFile.addEventListener('change', async () => {
+    const f = backupFile.files[0];
+    if (!f) return;
+    close();
+    await importBackup(f);
+  });
   const values = { ...s };
   sheet.querySelectorAll('[data-seg]').forEach(g => g.addEventListener('click', e => {
     const b = e.target.closest('[data-v]');
@@ -589,6 +609,106 @@ function openSettings() {
     close();
     toast('Сохранено');
   });
+}
+
+// ---------- Резервная копия ----------
+// Все заметки с кадрами — в один JSON-файл. Ключ DeepSeek в копию не попадает.
+// На iPhone удаление иконки стирает данные приложения, поэтому копия — единственная страховка.
+
+const BACKUP_KEY = 'vyzhimka.lastBackup';
+const BACKUP_REMIND_DAYS = 14;
+
+function backupOverdue() {
+  if (state.notes.length < 1) return false;
+  const last = +localStorage.getItem(BACKUP_KEY) || 0;
+  const oldest = Math.min(...state.notes.map(n => n.created));
+  const since = last || oldest;
+  return Date.now() - since > BACKUP_REMIND_DAYS * 864e5;
+}
+
+function backupStatusHtml() {
+  const last = +localStorage.getItem(BACKUP_KEY) || 0;
+  const tail = ' Копия нужна, чтобы не потерять заметки при удалении приложения и чтобы перенести их на другое устройство. Ключ DeepSeek в копию не попадает.';
+  const warn = text => `<span style="color:var(--red)">${text}</span>`;
+  if (!last) return (state.notes.length ? warn('Копию ещё не сохраняли.') : 'Заметок пока нет.') + tail;
+  const when = new Date(last).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+  return `Последняя копия: ${when}.` + (backupOverdue() ? ' ' + warn('Пора сохранить новую.') : '') + tail;
+}
+
+const blobToDataUrl = blob => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(blob);
+});
+
+async function exportBackup() {
+  const notes = await db.all();
+  if (!notes.length) { toast('Пока нечего сохранять'); return false; }
+  const out = [];
+  for (const n of notes) {
+    const frames = [];
+    for (const f of n.frames || []) frames.push({ id: f.id, t: f.t, ocr: f.ocr || '', image: f.blob ? await blobToDataUrl(f.blob) : null });
+    out.push({ ...n, frames });
+  }
+  const date = new Date().toISOString().slice(0, 10);
+  const name = `vyzhimka-${date}.json`;
+  const json = JSON.stringify({ app: 'vyzhimka', version: 1, exported: Date.now(), notes: out });
+  const file = new File([json], name, { type: 'application/json' });
+
+  // На телефоне — меню «Поделиться» (там есть «Сохранить в Файлы»), на компьютере — обычная загрузка.
+  let saved = false;
+  if (IS_MOBILE && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: 'Копия заметок «Выжимки»' }); saved = true; }
+    catch (err) { if (err?.name === 'AbortError') return false; }
+  }
+  if (!saved) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+  localStorage.setItem(BACKUP_KEY, String(Date.now()));
+  toast(`Копия сохранена: ${notes.length} ${plural(notes.length, 'заметка', 'заметки', 'заметок')}`);
+  return true;
+}
+
+async function importBackup(file) {
+  let data;
+  try { data = JSON.parse(await file.text()); }
+  catch { toast('Это не файл копии «Выжимки»'); return; }
+  if (data?.app !== 'vyzhimka' || !Array.isArray(data.notes)) { toast('Это не файл копии «Выжимки»'); return; }
+
+  const existing = new Set((await db.all()).map(n => n.id));
+  let added = 0, skipped = 0;
+  for (const n of data.notes) {
+    if (!n?.id || existing.has(n.id)) { skipped++; continue; }
+    const frames = [];
+    for (const f of n.frames || []) {
+      const blob = f.image ? await (await fetch(f.image)).blob() : null;
+      frames.push({ id: f.id, t: f.t, ocr: f.ocr || '', blob });
+    }
+    await db.put({ ...n, frames });
+    added++;
+  }
+  await reload();
+  requestPersistentStorage();
+  renderListIfVisible();
+  toast(added
+    ? `Восстановлено: ${added} ${plural(added, 'заметка', 'заметки', 'заметок')}${skipped ? `, ${skipped} уже были` : ''}`
+    : 'Все заметки из копии уже есть');
+}
+
+// Просим браузер не удалять данные при нехватке места (не спасает от удаления иконки).
+async function requestPersistentStorage() {
+  try {
+    if (navigator.storage?.persist && !(await navigator.storage.persisted())) await navigator.storage.persist();
+  } catch { /* браузер не поддерживает */ }
+}
+
+function renderListIfVisible() {
+  if (!location.hash.startsWith('#/note/')) renderList();
 }
 
 // ---------- Добавление рилса ----------
@@ -851,6 +971,7 @@ async function processJob(job) {
     };
     await db.put(note);
     await jobsDb.remove(job.id);
+    requestPersistentStorage();
     setStep('note', 'done', 'Готово');
     state.processing.delete(job.id);
     await reload();

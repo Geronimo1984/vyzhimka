@@ -224,3 +224,7 @@ details.transcript pre { white-space: pre-wrap; font-family: var(--font); font-s
 .install-card .btn svg.i { width: 20px; height: 20px; }
 .install-foot { display: flex; justify-content: center; margin-top: 6px; }
 .install-foot .nav-btn { font-size: 15px; }
+
+/* Точка на шестерёнке: пора сохранить копию */
+.nav-btn.gear { position: relative; }
+.nav-btn.gear .badge { position: absolute; top: 6px; right: 5px; width: 9px; height: 9px; border-radius: 50%; background: var(--red); border: 1.5px solid var(--bg); }
